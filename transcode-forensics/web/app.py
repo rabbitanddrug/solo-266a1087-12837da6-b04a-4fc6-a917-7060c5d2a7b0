@@ -26,13 +26,17 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from flask import Flask, jsonify, render_template, request
+from werkzeug.serving import make_server
 
 DATA_DIR = os.environ.get("FORENSICS_DATA_DIR", "/data")
 WORKER_NAMES = os.environ.get("WORKER_NAMES", "worker1 worker2").split()
+SUPERVISION_FILE = os.path.join(DATA_DIR, "supervision.json")
 # 停顿上限与采集延时的页面可填范围（秒），防止误填超长等待
 MIN_PAUSE_LIMIT = 0.5
 MAX_PAUSE_LIMIT = 120.0
 MAX_COLLECT_DELAY = 60.0
+# 网页可注入的“接下来几次启动在首帧前退出”上限
+MAX_CRASH_INJECT = 100
 
 app = Flask(__name__)
 
@@ -107,6 +111,105 @@ def read_worker_state(name: str) -> Optional[dict[str, Any]]:
     data["pid_now"] = pid
     data["proc_state"] = process_state(pid)
     return data
+
+
+# --------------------------------------------------------------------------- #
+# 看护状态（自动拉起限额 / 等待原因 / 首帧恢复判定）
+# --------------------------------------------------------------------------- #
+def read_supervision() -> Optional[dict[str, Any]]:
+    """读取看护脚本写入的 supervision.json；缺失或损坏时返回 None。"""
+    try:
+        with open(SUPERVISION_FILE, "r") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _injection_file(name: str) -> str:
+    return os.path.join(DATA_DIR, f"{name}.crash_before_first_frame")
+
+
+def read_injection(name: str) -> int:
+    try:
+        with open(_injection_file(name), "r") as fh:
+            return max(0, int(fh.read().strip() or "0"))
+    except (OSError, ValueError):
+        return 0
+
+
+def write_injection(name: str, count: int) -> None:
+    """原子写入注入余量；看护脚本每次拉起该路后原子减一。"""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(prefix=".injection-", dir=DATA_DIR)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"{count}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, _injection_file(name))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def supervision_view() -> dict[str, Any]:
+    """整理成页面/接口使用的看护视图。
+
+    关键语义：``recovered`` 只认“新实例已写出首帧”。看护脚本的
+    supervision.json 缺失时，退化为读取状态文件并与 pid 文件中的 pid 比对，
+    且同样要求 frames_done >= 1，绝不让上一实例的读数被判为恢复。
+    """
+    sup = read_supervision()
+    names = WORKER_NAMES
+    workers: dict[str, Any] = {}
+    if sup and isinstance(sup.get("workers"), dict):
+        for name in names:
+            item = dict(sup["workers"].get(name) or {})
+            workers[name] = item
+    for name in names:
+        item = workers.setdefault(name, {})
+        pid_now = read_pid(name)
+        state = read_worker_state(name)
+        first_frame = bool(
+            state
+            and pid_now is not None
+            and state.get("pid") == pid_now
+            and state.get("instance_id") == item.get("instance_id", state.get("instance_id"))
+            and int(state.get("frames_done", 0) or 0) >= 1
+        )
+        item["pid_now"] = pid_now
+        item["proc_state_now"] = process_state(pid_now)
+        item["first_frame_observed"] = first_frame
+        item["recovered"] = first_frame and item.get("proc_state_now") != "exited"
+        # 当前读数只认属于当前 pid 的状态文件；等待期间没有现场可看
+        if state and pid_now is not None and state.get("pid") == pid_now:
+            item["current_task"] = state.get("task_id")
+            item["current_frames"] = state.get("frames_done")
+        else:
+            item["current_task"] = None
+            item["current_frames"] = None
+        item["injection_remaining"] = read_injection(name)
+        item.setdefault("name", name)
+        if not item.get("waiting_reason") and item.get("phase") != "waiting":
+            item["waiting_reason"] = ""
+    config = (sup or {}).get("config") or {}
+    window = (sup or {}).get("window") or {}
+    events = (sup or {}).get("events") or []
+    return {
+        "supervision_available": sup is not None,
+        "supervisor": (sup or {}).get("supervisor", "unknown"),
+        "supervisor_pid": (sup or {}).get("supervisor_pid"),
+        "updated_at": (sup or {}).get("updated_at"),
+        "config": config,
+        "window": window,
+        "workers": workers,
+        "events": events,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -393,13 +496,51 @@ def index():
 @app.get("/api/status")
 def api_status():
     workers = [worker_snapshot(n) for n in WORKER_NAMES]
+    supervision = supervision_view()
     with STATE.lock:
         round_active = STATE.round is not None \
             and STATE.round.status == "running"
         latest = _round_to_dict(STATE.round) if STATE.round else None
     return jsonify({"workers": workers,
+                    "supervision": supervision,
                     "round_active": round_active,
                     "latest_round": latest})
+
+
+@app.get("/api/supervision")
+def api_supervision():
+    return jsonify({"ok": True, "supervision": supervision_view()})
+
+
+@app.post("/api/workers/<name>/crash-before-first-frame")
+def api_crash_before_first_frame(name: str):
+    """设置该路接下来几次启动都在转出首帧前退出（0 表示取消）。"""
+    if name not in WORKER_NAMES:
+        return jsonify({"ok": False, "error": "未知进程"}), 404
+    body = request.get_json(silent=True) or {}
+    raw = body.get("count", 1)
+    try:
+        count = int(raw)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "次数必须是整数"}), 400
+    if not (0 <= count <= MAX_CRASH_INJECT):
+        return jsonify({"ok": False,
+                        "error": f"次数需在 0~{MAX_CRASH_INJECT} 之间"}), 400
+    try:
+        write_injection(name, count)
+    except OSError as exc:
+        return jsonify({"ok": False, "error": f"写入注入文件失败: {exc}"}), 500
+    note = "已取消首帧前退出注入" if count == 0 else \
+        f"已设置 {name} 接下来 {count} 次启动在首帧前退出"
+    return jsonify({"ok": True, "count": count, "note": note})
+
+
+@app.get("/api/workers/<name>/supervision")
+def api_worker_supervision(name: str):
+    if name not in WORKER_NAMES:
+        return jsonify({"ok": False, "error": "未知进程"}), 404
+    view = supervision_view()
+    return jsonify({"ok": True, "worker": view["workers"].get(name)})
 
 
 @app.post("/api/workers/<name>/pause")
@@ -548,4 +689,6 @@ def _round_to_dict(rec: RoundRecord) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    server = make_server("0.0.0.0", int(os.environ.get("PORT", "8000")),
+                         app, threaded=True)
+    server.serve_forever()

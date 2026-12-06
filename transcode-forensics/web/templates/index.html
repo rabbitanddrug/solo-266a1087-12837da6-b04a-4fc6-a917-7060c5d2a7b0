@@ -24,6 +24,19 @@
   .panel h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
   .kv { display: grid; grid-template-columns: 110px 1fr; gap: 4px 10px;
         font-size: 13px; }
+  .extra { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .sup-window { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+                 font-size: 13px; margin-bottom: 12px; }
+  .meter { flex: 1 1 240px; height: 10px; background: #0e1620;
+           border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+  .meter > i { display: block; height: 100%; background: var(--accent); }
+  .meter.full > i { background: var(--bad); }
+  .sup-workers { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .sup-card { background: #0e1620; border: 1px solid var(--line);
+              border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+  .sup-card h3 { margin: 0 0 6px; font-size: 14px; display: flex;
+                 justify-content: space-between; }
+  .sup-card .reason { margin-top: 8px; color: var(--warn); min-height: 18px; }
   .kv .k { color: var(--muted); }
   .badge { display: inline-block; padding: 1px 9px; border-radius: 999px;
            font-size: 12px; font-weight: 600; }
@@ -42,6 +55,8 @@
   label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
   input { width: 100%; background: #0e1620; border: 1px solid var(--line);
           color: var(--text); border-radius: 7px; padding: 8px 10px; font-size: 14px; }
+  select { width: 100%; background: #0e1620; border: 1px solid var(--line);
+           color: var(--text); border-radius: 7px; padding: 8px 10px; font-size: 14px; }
   .delays { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .status-line { font-size: 13px; color: var(--muted); margin-top: 8px;
                  min-height: 20px; }
@@ -95,6 +110,30 @@
     <div class="row">
       <button class="primary" id="startBtn">开始本轮采集</button>
       <span class="status-line" id="startMsg"></span>
+    </div>
+    <div class="flash" id="flash"></div>
+  </section>
+
+  <section class="panel">
+    <h2>自动拉起限额（两路共用，任意连续窗口）</h2>
+    <div id="supWindow" class="sup-window"><p class="muted">尚未读取到看护状态。</p></div>
+    <div id="supWorkers" class="sup-workers"></div>
+    <h2 style="margin-top:16px">设置首帧前退出（自测用）</h2>
+    <div class="grid2">
+      <div>
+        <label for="injectWorker">目标进程</label>
+        <select id="injectWorker">
+          {% for n in worker_names %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label for="injectCount">接下来几次启动在首帧前退出（0 取消）</label>
+        <input id="injectCount" type="number" min="0" max="100" step="1" value="2">
+      </div>
+    </div>
+    <div class="row">
+      <button id="injectBtn">设置首帧前退出</button>
+      <span class="status-line" id="injectMsg"></span>
     </div>
     <div class="flash" id="flash"></div>
   </section>
@@ -165,6 +204,78 @@ async function killWorker(name) {
 }
 function flash(msg) { document.getElementById("flash").textContent = msg || ""; }
 
+const PHASE_MAP = { running: "转码中（已过首帧）", starting: "已拉起，等待首帧",
+                    waiting: "等待自动拉起名额" };
+function phaseBadge(w) {
+  if (w.phase === "waiting") return `<span class="badge b-stopped">等待名额</span>`;
+  if (w.phase === "starting") return `<span class="badge b-manual">等待首帧</span>`;
+  if (w.recovered) return `<span class="badge b-running">已恢复</span>`;
+  return `<span class="badge b-exited">未恢复</span>`;
+}
+
+function renderSupervision(sup) {
+  const wrap = document.getElementById("supWindow");
+  const list = document.getElementById("supWorkers");
+  if (!sup) {
+    wrap.innerHTML = `<p class="muted">尚未读取到看护状态。</p>`;
+    list.innerHTML = "";
+    return;
+  }
+  const cfg = sup.config || {};
+  const win = sup.window || {};
+  const used = win.used ?? 0, limit = win.limit ?? cfg.restart_limit ?? "—";
+  const remain = win.remaining ?? 0;
+  const pct = limit ? Math.min(100, Math.round(used / limit * 100)) : 0;
+  const release = win.next_release_in != null
+    ? `下一名额约 ${win.next_release_in}s 后释放` : "窗口未满";
+  wrap.innerHTML = `
+    <span>任意连续 <b>${cfg.restart_window ?? win.seconds}s</b> 内最多
+      <b>${limit}</b> 次自动拉起（N 至少 2）</span>
+    <span>窗口内已用 <b>${used}</b> / ${limit} 次，剩余 <b>${remain}</b> 次</span>
+    <span class="muted">${release}</span>
+    <div class="meter ${used >= limit ? "full" : ""}"><i style="width:${pct}%"></i></div>
+    <span class="muted">保留策略：${cfg.reserve_for_running
+      ? "为仍在转码的一路保留最后 1 次" : "可用完余量"}
+       · 看护：${sup.supervisor || "unknown"}</span>`;
+
+  list.innerHTML = (sup.workers ? WORKERS.map(n => {
+    const s = sup.workers[n] || {};
+    const ff = s.first_frame_at
+      ? new Date(s.first_frame_at * 1000).toLocaleTimeString() : "—";
+    return `<div class="sup-card">
+      <h3>${n} ${phaseBadge(s)}</h3>
+      <div class="kv">
+        <span class="k">PID</span><span>${s.pid_now ?? "—"}</span>
+        <span class="k">进程状态</span><span>${s.proc_state_now ?? "—"}</span>
+        <span class="k">当前读数</span>
+        <span>${s.current_task != null ? `任务 ${s.current_task} / ${s.current_frames} 帧` : "—"}</span>
+        <span class="k">首帧判定</span>
+        <span>${s.recovered ? `已在 ${ff} 转出首帧（本实例）` : "尚未转出首帧（上一实例读数不算）"}</span>
+        <span class="k">窗口内尝试</span>
+        <span>${s.attempts_in_window ?? 0} 次（两路合计 ${used} 次）</span>
+        <span class="k">首帧前退出</span>
+        <span>累计 ${s.exit_before_first_frame_total ?? 0} 次；注入余量
+          ${s.crash_before_first_frame_remaining ?? 0} 次</span>
+        <span class="k">本次故障</span>
+        <span>${s.fault_active ? (s.retried_since_fault ? "已重试过" : "尚未重试") : "已恢复"}</span>
+      </div>
+      <div class="reason">${s.waiting_reason ? "等待原因：" + s.waiting_reason : ""}</div>
+    </div>`;
+  }).join("") : "");
+}
+
+async function injectCrash() {
+  const name = document.getElementById("injectWorker").value;
+  const count = parseInt(document.getElementById("injectCount").value, 10);
+  const r = await api(`/api/workers/${name}/crash-before-first-frame`,
+    { method: "POST", body: JSON.stringify({ count: count }) });
+  document.getElementById("injectMsg").textContent =
+    r.data.note || r.data.error || "已提交";
+  flash(r.data.error || "");
+  refresh();
+}
+document.getElementById("injectBtn").addEventListener("click", injectCrash);
+
 async function startRound() {
   const delays = {};
   for (const n of WORKERS) delays[n] = parseFloat(document.getElementById(`delay-${n}`).value) || 0;
@@ -217,6 +328,7 @@ async function refresh() {
   if (!r.ok) return;
   roundActive = r.data.round_active;
   renderWorkers(r.data.workers);
+  renderSupervision(r.data.supervision);
   const rec = r.data.latest_round;
   if (rec && rec.id !== lastRoundId) lastRoundId = rec.id;
   renderReport(rec);

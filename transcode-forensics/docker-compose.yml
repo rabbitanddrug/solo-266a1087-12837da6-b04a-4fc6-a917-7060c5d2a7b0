@@ -7,6 +7,12 @@ services:
       FORENSICS_DATA_DIR: /data
       WORKER_NAMES: "worker1 worker2"
       WORKER_INTERVAL: "0.2"
+      # 两路共用的自动拉起限额：任意连续 RESTART_WINDOW 秒内合计最多
+      # RESTART_LIMIT 次自动拉起尝试（N 至少为 2；首帧前退出也算一次）。
+      RESTART_LIMIT: "${RESTART_LIMIT:-3}"
+      RESTART_WINDOW: "${RESTART_WINDOW:-8}"
+      # 0=一路在等时可用完余量；1=为仍在转码的一路保留最后 1 次
+      RESERVE_FOR_RUNNING: "${RESERVE_FOR_RUNNING:-0}"
     volumes:
       - forensics-data:/data
     restart: unless-stopped
